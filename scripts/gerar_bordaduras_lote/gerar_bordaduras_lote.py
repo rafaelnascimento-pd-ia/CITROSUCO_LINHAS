@@ -17,7 +17,7 @@ import argparse
 import numpy as np
 import geopandas as gpd
 import rasterio
-from shapely.geometry import Polygon, MultiPolygon, MultiLineString
+from shapely.geometry import Polygon, MultiPolygon, MultiLineString, LineString
 from pyproj import CRS, Transformer
 
 def sanitize_filename(name):
@@ -64,17 +64,17 @@ def make_polygon_3d(poly, mdt_src):
 
 
 def make_bordadura_route(poly):
-    """Extrai o contorno externo 3D como MultiLineString para a rota."""
+    """Extrai o contorno externo como rota contínua, sem corte artificial."""
     if poly is None or poly.is_empty:
         return None
     polygons = list(poly.geoms) if poly.geom_type == 'MultiPolygon' else [poly]
     rings = [list(part.exterior.coords) for part in polygons if part.geom_type == 'Polygon']
     rings = [coords for coords in rings if len(coords) >= 2 and all(len(c) >= 3 for c in coords)]
+    if not rings:
+        return None
     if len(rings) == 1:
-        ring = rings[0]
-        midpoint = len(ring) // 2
-        rings = [ring[:midpoint + 1], ring[midpoint:]]
-    return MultiLineString(rings) if rings else None
+        return LineString(rings[0])
+    return MultiLineString(rings)
 
 def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, buffer_distance,
                    partition_resolution=1.0, partition_max_cells=4_000_000):
@@ -204,7 +204,11 @@ def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, b
 
     # A rota acompanha a bordadura pelo meio da faixa de manobra.
     route_polygons = gpd.GeoSeries(force_2d(gdf_out.geometry.array), crs=gdf_out.crs).to_crs(metric_crs)
-    route_polygons = route_polygons.buffer(-buffer_distance / 2).to_crs(src_mdt.crs)
+    # The centerline stays inside the maneuver band. The inward buffer uses
+    # round joins, which avoids inheriting sharp polygon corners as square
+    # turns in the vehicle route.
+    route_offset_m = max(buffer_distance / 2, 3.27)
+    route_polygons = route_polygons.buffer(-route_offset_m, resolution=16).to_crs(src_mdt.crs)
     route_geometries = []
     for polygon in route_polygons:
         if polygon.is_empty:

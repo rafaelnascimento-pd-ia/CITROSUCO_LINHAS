@@ -18,8 +18,8 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from shapely import line_interpolate_point, make_valid
-from shapely.geometry import LineString, Polygon, shape
-from shapely.ops import unary_union
+from shapely.geometry import LineString, MultiLineString, Polygon, shape
+from shapely.ops import linemerge, unary_union
 from shapely.strtree import STRtree
 from skimage.segmentation import watershed
 
@@ -101,6 +101,16 @@ def _options(options):
         if cfg[key] is not None and float(cfg[key]) <= 0:
             raise ValueError(f"{key} deve ser positivo.")
     return cfg
+
+
+def _same_row_duplicate(line, existing, tolerance_m=0.5):
+    """Match the Inspector's shorter-row-on-longer-row duplicate rule."""
+    short, long = (line, existing) if line.length <= existing.length else (existing, line)
+    count = max(2, int(math.ceil(short.length)) + 1)
+    return all(
+        short.interpolate(distance).distance(long) < tolerance_m
+        for distance in np.linspace(0.0, short.length, count)
+    )
 
 
 def _samples(lines, step, tangent_window):
@@ -310,7 +320,38 @@ def partition_lines(lines_gdf, parents_gdf, options=None, min_spacing=4.0, max_s
         raise ValueError("Faixa de espaçamento inválida para separar talhões.")
     parents = metric_frame(parents_gdf).reset_index(drop=True)
     rows = lines_gdf.to_crs(parents.crs).reset_index(drop=True)
-    source_lines = [(i, part) for i, geom in enumerate(rows.geometry) for part in parts(geom, "LineString")]
+    source_lines = []
+    seen_lines = set()
+    for source_index, geom in enumerate(rows.geometry):
+        line_parts = parts(geom, "LineString")
+        if not line_parts:
+            continue
+        # Join pieces that already meet at their endpoints. Never draw a new
+        # segment across a real gap; disconnected pieces remain explicit rows
+        # for later review instead of becoming a fabricated planting line.
+        merged = linemerge(MultiLineString(line_parts)) if len(line_parts) > 1 else line_parts[0]
+        merged_parts = parts(merged, "LineString")
+        for line in merged_parts:
+            coordinates = tuple((round(float(c[0]), 4), round(float(c[1]), 4)) for c in line.coords)
+            reverse = tuple(reversed(coordinates))
+            key = min(coordinates, reverse)
+            if key in seen_lines:
+                continue
+            seen_lines.add(key)
+            source_lines.append((source_index, line))
+    if source_lines:
+        duplicate_tree = STRtree([line for _, line in source_lines])
+        unique_lines = []
+        for index, item in enumerate(source_lines):
+            line = item[1]
+            duplicates = any(
+                int(other) < index
+                and _same_row_duplicate(line, source_lines[int(other)][1])
+                for other in duplicate_tree.query(line.buffer(0.5), predicate="intersects")
+            )
+            if not duplicates:
+                unique_lines.append(item)
+        source_lines = unique_lines
     line_geometries = [line for _, line in source_lines]
     tree = STRtree(line_geometries)
     fields, clipped, diagnostics = [], [], []

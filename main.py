@@ -18,8 +18,9 @@ import rasterio
 import geopandas as gpd
 import numpy as np
 from pyproj import Transformer
+from shapely import make_valid
 from shapely.geometry import LineString, MultiLineString, Polygon, MultiPolygon
-from shapely.ops import unary_union
+from shapely.ops import linemerge, unary_union
 
 from src.inference import run_inference, run_segmented_inference_pipeline
 from src.postprocess import run_postprocessing
@@ -140,7 +141,11 @@ def export_restricted_area_shapefile(input_path, output_dir):
         gdf = gpd.read_file(path)
         if gdf.empty or gdf.crs is None:
             raise ValueError(f'Área restrita vazia ou sem CRS definido: {path}')
-        geographic_geometries.extend(gdf.to_crs('EPSG:4326').geometry.tolist())
+        geographic_geometries.extend(
+            make_valid(geom)
+            for geom in gdf.to_crs('EPSG:4326').geometry
+            if geom is not None and not geom.is_empty
+        )
     geographic = gpd.GeoDataFrame(geometry=geographic_geometries, crs='EPSG:4326')
     center = geographic.geometry.unary_union.centroid
     zone = max(1, min(60, int((center.x + 180) // 6) + 1))
@@ -151,7 +156,14 @@ def export_restricted_area_shapefile(input_path, output_dir):
     for geom in projected.geometry:
         if geom is None or geom.is_empty:
             continue
-        candidates = list(geom.geoms) if geom.geom_type == 'MultiPolygon' else [geom]
+        candidates = []
+        pending = [geom]
+        while pending:
+            candidate = pending.pop()
+            if candidate.geom_type == 'Polygon':
+                candidates.append(candidate)
+            elif hasattr(candidate, 'geoms'):
+                pending.extend(candidate.geoms)
         for polygon in candidates:
             if polygon.geom_type != 'Polygon':
                 continue
@@ -319,7 +331,7 @@ def normalize_result_shapefiles(
                         valid_coords = [
                             coord[:2]
                             for geom in output_geometries if geom is not None
-                            for line in geom.geoms for coord in line.coords
+                            for line in line_parts(geom) for coord in line.coords
                         ]
                         if len(valid_coords) >= 2:
                             centered = np.asarray(valid_coords, dtype=float)
@@ -337,7 +349,7 @@ def normalize_result_shapefiles(
                                 records.append((float('inf'), idx, None, None))
                                 continue
                             parts = []
-                            for line in geom.geoms:
+                            for line in line_parts(geom):
                                 coords = list(line.coords)
                                 start_proj = np.dot(np.asarray(coords[0][:2]), direction)
                                 end_proj = np.dot(np.asarray(coords[-1][:2]), direction)
@@ -345,7 +357,7 @@ def normalize_result_shapefiles(
                                     coords.reverse()
                                 parts.append(coords)
                             parts.sort(key=lambda coords: float(np.mean([np.dot(np.asarray(c[:2]), across) for c in coords])))
-                            normalized = MultiLineString(parts)
+                            normalized = linemerge(MultiLineString(parts))
                             all_coords = [coord for part in parts for coord in part]
                             order_key = float(np.mean([np.dot(np.asarray(c[:2]), across) for c in all_coords]))
                             records.append((order_key, idx, normalized, parts[0][0] if parts else None))
@@ -375,48 +387,43 @@ def normalize_result_shapefiles(
                                 return sum(len(part.coords) for part in geom.geoms)
                             return 0
 
-                        def force_multipart(geom):
-                            if geom is None or geom.is_empty:
-                                return geom
-                            if geom.geom_type == 'MultiLineString' and len(geom.geoms) > 1:
-                                return geom
-                            if geom.geom_type == 'LineString':
-                                coords = list(geom.coords)
-                            elif geom.geom_type == 'MultiLineString' and geom.geoms:
-                                coords = list(geom.geoms[0].coords)
-                            else:
-                                return geom
-                            if len(coords) < 2:
-                                return geom
-                            if len(coords) == 2:
-                                midpoint_coord = tuple(
-                                    (start + end) / 2.0
-                                    for start, end in zip(coords[0], coords[1])
-                                )
-                                return MultiLineString([
-                                    [coords[0], midpoint_coord],
-                                    [midpoint_coord, coords[1]],
-                                ])
-                            midpoint = len(coords) // 2
-                            return MultiLineString([coords[:midpoint + 1], coords[midpoint:]])
-
                         tolerances = [simplify_tolerance_m * step for step in range(1, 6)]
                         simplified = []
                         for geom in metric_gdf.geometry:
                             base_geom = geom
                             if is_route:
-                                # Preserve the external contour of each buffered field.
-                                simplified.append(base_geom)
+                                # Keep the route inside the buffered field and
+                                # reduce excess vertices without changing its
+                                # topology. The source generator builds this as
+                                # a continuous inset contour with rounded joins.
+                                candidate = base_geom
+                                for tolerance in (
+                                    route_simplify_tolerance_m * step
+                                    for step in range(1, 6)
+                                ):
+                                    candidate = base_geom.simplify(
+                                        tolerance, preserve_topology=True
+                                    )
+                                    if vertex_count(candidate) <= max_line_vertices:
+                                        break
+                                simplified.append(candidate)
                                 continue
                             if geom.geom_type == 'MultiLineString' and not is_route and 'field_id' in gdf.columns:
-                                simplified.append(force_multipart(base_geom))
+                                # Keep connected pieces merged. Artificially
+                                # splitting a row into two parts makes the JAV
+                                # inspector report ROW_SPLIT and the planner may
+                                # drop multipart tasks altogether.
+                                simplified.append(linemerge(base_geom))
                                 continue
                             candidate = base_geom
                             for tolerance in tolerances:
                                 candidate = base_geom.simplify(tolerance, preserve_topology=True)
                                 if vertex_count(candidate) <= max_line_vertices:
                                     break
-                            simplified.append(force_multipart(candidate))
+                            # Do not manufacture multipart rows. If distinct
+                            # pieces cannot be merged, preserve that geometry so
+                            # final JAV validation can report the real defect.
+                            simplified.append(linemerge(candidate) if candidate.geom_type == 'MultiLineString' else candidate)
                         metric_gdf.geometry = gpd.GeoSeries(
                             simplified, index=metric_gdf.index, crs=metric_crs
                         )
@@ -451,7 +458,7 @@ def normalize_result_shapefiles(
                         from src.field_partition import project_polygons
                         gdf = project_polygons(gdf, 'EPSG:4326')
                     delivery_columns = ['X', 'Y', 'Z']
-                    if upper_name.startswith('PREDICAO_ENTRELINHAS'):
+                    if upper_name.startswith(('PREDICAO_LINHAS', 'PREDICAO_ENTRELINHAS')):
                         gdf['line_order'] = range(1, len(gdf) + 1)
                         delivery_columns.append('line_order')
                     gdf = gdf[delivery_columns + [gdf.geometry.name]]
