@@ -5,6 +5,7 @@ import sys
 import subprocess
 import tempfile
 import shutil
+from dataclasses import replace
 
 # Desativa PyGEOS para compatibilidade com Shapely 2.0+ e suprime warning
 os.environ['USE_PYGEOS'] = '0'
@@ -22,6 +23,11 @@ from shapely.ops import unary_union
 
 from src.inference import run_inference, run_segmented_inference_pipeline
 from src.postprocess import run_postprocessing
+from src.interrow_reconstruction import DEFAULTS
+from src.interrows import generate_interrows as run_interrows, NoDetectedLinesError
+
+
+SHAPEFILE_EXTENSIONS = frozenset({'.shp', '.shx', '.dbf', '.prj', '.cpg', '.qix', '.sbn', '.sbx'})
 
 
 def load_config(config_path):
@@ -79,8 +85,12 @@ def wrap_with_defaults(cfg):
         'profile': 'tiro_reto',
         'calc_entrelinhas': False,
         'extend_to_boundary': None,
-        'min_row_spacing_m': 4.0,
-        'max_row_spacing_m': 8.5,
+        'min_row_spacing_m': DEFAULTS.min_row_spacing,
+        'max_row_spacing_m': DEFAULTS.max_row_spacing,
+        'interrow_completion_mode': DEFAULTS.completion_mode,
+        'interrow_spacing_m': DEFAULTS.spacing_m,
+        'interrow_boundary_margin_m': DEFAULTS.boundary_margin_m,
+        'interrow_max_deviation_m': DEFAULTS.max_deviation_m,
         'centerline_method': 'skeleton_v2',
         'merge_method': 'spatial_cost',
         'dedup_method': 'overlap_parallelism',
@@ -114,20 +124,28 @@ def normalize_config_paths(cfg, base_dir=None):
     cfg['data_dir'] = normalize_path(cfg.get('data_dir'), base_dir)
     cfg['models_dir'] = normalize_path(cfg.get('models_dir'), base_dir)
     cfg['output_dir'] = normalize_path(cfg.get('output_dir'), base_dir)
-    cfg['area_restrita_path'] = normalize_path(cfg.get('area_restrita_path'), base_dir)
+    restricted_paths = cfg.get('area_restrita_path')
+    if isinstance(restricted_paths, (list, tuple)):
+        cfg['area_restrita_path'] = [normalize_path(path, base_dir) for path in restricted_paths]
+    else:
+        cfg['area_restrita_path'] = normalize_path(restricted_paths, base_dir)
     return cfg
 
 
 def export_restricted_area_shapefile(input_path, output_dir):
     """Export polygon restrictions as a 3D MultiPolygon Shapefile in local UTM."""
-    gdf = gpd.read_file(input_path)
-    if gdf.empty or gdf.crs is None:
-        raise ValueError('Área restrita vazia ou sem CRS definido.')
-    geographic = gdf.to_crs('EPSG:4326')
+    input_paths = input_path if isinstance(input_path, (list, tuple)) else [input_path]
+    geographic_geometries = []
+    for path in input_paths:
+        gdf = gpd.read_file(path)
+        if gdf.empty or gdf.crs is None:
+            raise ValueError(f'Área restrita vazia ou sem CRS definido: {path}')
+        geographic_geometries.extend(gdf.to_crs('EPSG:4326').geometry.tolist())
+    geographic = gpd.GeoDataFrame(geometry=geographic_geometries, crs='EPSG:4326')
     center = geographic.geometry.unary_union.centroid
     zone = max(1, min(60, int((center.x + 180) // 6) + 1))
     epsg = (32600 if center.y >= 0 else 32700) + zone
-    projected = gdf.to_crs(epsg=epsg)
+    projected = geographic.to_crs(epsg=epsg)
 
     polygons = []
     for geom in projected.geometry:
@@ -157,45 +175,48 @@ def export_restricted_area_shapefile(input_path, output_dir):
 
 
 def generate_interrows(
-    lines_path,
-    talhao_path,
-    output_dir,
-    min_spacing,
-    max_spacing,
-    base_dir,
-    max_bridge_gap=0.75,
+    lines_path, talhao_path, output_dir, min_spacing, max_spacing, base_dir=None,
+    max_bridge_gap=DEFAULTS.max_bridge_gap, completion_mode=DEFAULTS.completion_mode,
+    spacing_m=DEFAULTS.spacing_m, boundary_margin_m=DEFAULTS.boundary_margin_m,
+    max_deviation_m=DEFAULTS.max_deviation_m, exclusion_paths=None,
+    exclusion_margin_m=DEFAULTS.exclusion_margin_m, input_kind=DEFAULTS.input_kind,
 ):
-    """Gera entrelinhas curvas usando as linhas já exportadas pelo pipeline."""
-    script_path = os.path.join(
-        base_dir,
-        'scripts',
-        'calcular_entrelinhas_curvas',
-        'calcular_entrelinhas_curvas_robusto.py'
+    """Generate interrows in this process; retain the existing caller interface."""
+    options = replace(DEFAULTS, min_row_spacing=min_spacing, max_row_spacing=max_spacing,
+        max_bridge_gap=max_bridge_gap, completion_mode=completion_mode, spacing_m=spacing_m,
+        input_kind=input_kind,
+        boundary_margin_m=boundary_margin_m, max_deviation_m=max_deviation_m,
+        exclusion_margin_m=exclusion_margin_m)
+    paths = exclusion_paths if isinstance(exclusion_paths, (list, tuple)) else [exclusion_paths]
+    return run_interrows(lines_path, talhao_path, output_dir, options=options,
+                         exclusion_paths=[path for path in paths if path])
+
+
+def generate_configured_interrows(results, cfg, talhao_path, base_dir=None):
+    """Use the same completion behavior across CLI workflows."""
+    if not bool(cfg.get('calc_entrelinhas', False)):
+        return results
+    if not bool(cfg.get('export_as_lines', False)):
+        raise ValueError('Para calcular entrelinhas, configure também export_as_lines: true.')
+    detected_path = results['geojson']
+    reviewed_path = normalize_path(cfg.get('interrow_reference_path'), base_dir)
+    lines_path = reviewed_path or detected_path
+    path, count = generate_interrows(
+        lines_path, results.get('talhoes_geojson') or talhao_path,
+        os.path.dirname(detected_path),
+        float(cfg.get('min_row_spacing_m', DEFAULTS.min_row_spacing)), float(cfg.get('max_row_spacing_m', DEFAULTS.max_row_spacing)),
+        base_dir or os.path.dirname(os.path.abspath(__file__)),
+        max_bridge_gap=float(cfg.get('interrow_max_bridge_gap_m', DEFAULTS.max_bridge_gap)),
+        completion_mode=cfg.get('interrow_completion_mode', DEFAULTS.completion_mode),
+        spacing_m=cfg.get('interrow_spacing_m', DEFAULTS.spacing_m),
+        boundary_margin_m=float(cfg.get('interrow_boundary_margin_m', DEFAULTS.boundary_margin_m)),
+        max_deviation_m=float(cfg.get('interrow_max_deviation_m', DEFAULTS.max_deviation_m)),
+        input_kind='interrows' if reviewed_path else DEFAULTS.input_kind,
+        exclusion_paths=cfg.get('area_restrita_path'),
+        exclusion_margin_m=float(cfg.get('area_restrita_margem_seguranca_m', DEFAULTS.exclusion_margin_m)),
     )
-    if not os.path.isfile(lines_path):
-        raise FileNotFoundError(f'Arquivo de linhas para calcular entrelinhas não encontrado: {lines_path}')
-    if not os.path.isfile(script_path):
-        raise FileNotFoundError(f'Script de cálculo de entrelinhas não encontrado: {script_path}')
-
-    command = [
-        sys.executable,
-        script_path,
-        '--input_lines', lines_path,
-        '--talhao_path', talhao_path,
-        '--output_dir', output_dir,
-        '--min_row_spacing', str(min_spacing),
-        '--max_row_spacing', str(max_spacing),
-        '--max_bridge_gap', str(max_bridge_gap),
-    ]
-    print('=== Calculando entrelinhas curvas a partir das linhas detectadas ===')
-    subprocess.run(command, check=True)
-
-    interrows_path = os.path.join(output_dir, 'predicao_entrelinhas.geojson')
-    if not os.path.isfile(interrows_path):
-        raise FileNotFoundError(f'O cálculo terminou sem gerar o arquivo esperado: {interrows_path}')
-    interrows = gpd.read_file(interrows_path)
-    print(f'[OK] {len(interrows)} trecho(s) de entrelinha salvo(s) em: {interrows_path}')
-    return interrows_path, len(interrows)
+    results.update(entrelinhas_geojson=path, num_entrelinhas=count)
+    return results
 
 
 def normalize_result_shapefiles(
@@ -379,95 +400,21 @@ def normalize_result_shapefiles(
                             midpoint = len(coords) // 2
                             return MultiLineString([coords[:midpoint + 1], coords[midpoint:]])
 
-                        def smooth_route_line(line):
-                            coords = np.asarray(line.coords, dtype=float)
-                            if len(coords) < 3:
-                                return line
-                            closed = np.linalg.norm(coords[0, :2] - coords[-1, :2]) < 1e-6
-                            core = coords[:-1].copy() if closed else coords.copy()
-                            if len(core) < 3:
-                                return line
-
-                            if closed:
-                                turns = []
-                                for idx in range(len(core)):
-                                    incoming = core[idx, :2] - core[(idx - 1) % len(core), :2]
-                                    outgoing = core[(idx + 1) % len(core), :2] - core[idx, :2]
-                                    incoming_len = np.linalg.norm(incoming)
-                                    outgoing_len = np.linalg.norm(outgoing)
-                                    if incoming_len <= 1e-9 or outgoing_len <= 1e-9:
-                                        turns.append(float('inf'))
-                                        continue
-                                    cosine = np.dot(incoming / incoming_len, outgoing / outgoing_len)
-                                    turns.append(float(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))))
-                                turns = np.asarray(turns)
-
-                            smoothed = []
-                            for idx, point in enumerate(core):
-                                if (closed and idx == 0) or (not closed and idx in (0, len(core) - 1)):
-                                    smoothed.append(tuple(point))
-                                    continue
-                                prev_idx = (idx - 1) % len(core)
-                                next_idx = (idx + 1) % len(core)
-                                incoming = point[:2] - core[prev_idx, :2]
-                                outgoing = core[next_idx, :2] - point[:2]
-                                incoming_len = np.linalg.norm(incoming)
-                                outgoing_len = np.linalg.norm(outgoing)
-                                if incoming_len <= 1e-9 or outgoing_len <= 1e-9:
-                                    smoothed.append(tuple(point))
-                                    continue
-                                if closed:
-                                    turn = turns[idx]
-                                else:
-                                    in_unit = incoming / incoming_len
-                                    out_unit = outgoing / outgoing_len
-                                    turn = float(np.degrees(np.arccos(np.clip(np.dot(in_unit, out_unit), -1.0, 1.0))))
-                                if turn < route_smoothing_min_turn_deg:
-                                    smoothed.append(tuple(point))
-                                    continue
-                                cut = min(
-                                    route_smoothing_radius_m,
-                                    incoming_len * 0.25,
-                                    outgoing_len * 0.25,
-                                )
-                                before = point.copy()
-                                after = point.copy()
-                                before[:2] = point[:2] - cut * incoming / incoming_len
-                                after[:2] = point[:2] + cut * outgoing / outgoing_len
-                                if len(point) > 2:
-                                    before[2] = point[2] - cut / incoming_len * (point[2] - core[prev_idx, 2])
-                                    after[2] = point[2] + cut / outgoing_len * (core[next_idx, 2] - point[2])
-                                smoothed.extend([tuple(before), tuple(after)])
-
-                            if closed:
-                                smoothed.append(smoothed[0])
-                            return LineString(smoothed)
-
-                        tolerances = (
-                            [route_simplify_tolerance_m]
-                            if is_route
-                            else [simplify_tolerance_m * step for step in range(1, 6)]
-                        )
+                        tolerances = [simplify_tolerance_m * step for step in range(1, 6)]
                         simplified = []
                         for geom in metric_gdf.geometry:
                             base_geom = geom
-                            if is_route and 'field_id' in gdf.columns:
-                                # Shared cuts must remain on the exact boundary;
-                                # smoothing would enter a neighbouring planting block.
-                                simplified.append(force_multipart(base_geom))
+                            if is_route:
+                                # Preserve the external contour of each buffered field.
+                                simplified.append(base_geom)
                                 continue
                             if geom.geom_type == 'MultiLineString' and not is_route and 'field_id' in gdf.columns:
                                 simplified.append(force_multipart(base_geom))
                                 continue
-                            if is_route and geom.geom_type == 'MultiLineString':
-                                route_parts = [smooth_route_line(part) for part in geom.geoms]
-                                base_geom = MultiLineString(route_parts)
-                            elif is_route and geom.geom_type == 'LineString':
-                                base_geom = smooth_route_line(geom)
                             candidate = base_geom
                             for tolerance in tolerances:
                                 candidate = base_geom.simplify(tolerance, preserve_topology=True)
-                                if is_route or vertex_count(candidate) <= max_line_vertices:
+                                if vertex_count(candidate) <= max_line_vertices:
                                     break
                             simplified.append(force_multipart(candidate))
                         metric_gdf.geometry = gpd.GeoSeries(
@@ -503,9 +450,11 @@ def normalize_result_shapefiles(
                     if is_boundary:
                         from src.field_partition import project_polygons
                         gdf = project_polygons(gdf, 'EPSG:4326')
-                    # IDs are needed above to preserve child boundaries, but
-                    # the delivery attribute table contains coordinates only.
-                    gdf = gdf[['X', 'Y', 'Z', gdf.geometry.name]]
+                    delivery_columns = ['X', 'Y', 'Z']
+                    if upper_name.startswith('PREDICAO_ENTRELINHAS'):
+                        gdf['line_order'] = range(1, len(gdf) + 1)
+                        delivery_columns.append('line_order')
+                    gdf = gdf[delivery_columns + [gdf.geometry.name]]
                     gdf.to_file(path, driver='ESRI Shapefile', encoding='UTF-8')
 
 
@@ -661,7 +610,7 @@ def train_infer_command(cfg, base_dir=None):
     checkpoint_path = cfg.get('checkpoint_path') or saved_model or os.path.join(cfg['models_dir'], 'best_model.pth')
     path_linhas = normalize_path(cfg.get('path_linhas'), base_dir)
     print(f'Executando inferência e pós-processamento com checkpoint: {checkpoint_path}')
-    run_segmented_inference_pipeline(
+    results = run_segmented_inference_pipeline(
         raster_path=raster_path,
         talhao_path=talhao_path,
         checkpoint_path=checkpoint_path,
@@ -678,8 +627,8 @@ def train_infer_command(cfg, base_dir=None):
         profile=cfg.get('profile', 'tiro_reto'),
         calc_entrelinhas=bool(cfg.get('calc_entrelinhas', False)),
         extend_to_boundary=cfg.get('extend_to_boundary'),
-        min_row_spacing_m=float(cfg.get('min_row_spacing_m', 4.0)),
-        max_row_spacing_m=float(cfg.get('max_row_spacing_m', 8.5)),
+        min_row_spacing_m=float(cfg.get('min_row_spacing_m', DEFAULTS.min_row_spacing)),
+        max_row_spacing_m=float(cfg.get('max_row_spacing_m', DEFAULTS.max_row_spacing)),
         logger=print,
         centerline_method=cfg.get('centerline_method', 'skeleton_v2'),
         merge_method=cfg.get('merge_method', 'spatial_cost'),
@@ -699,7 +648,9 @@ def train_infer_command(cfg, base_dir=None):
         write_run_metadata_file=bool(cfg.get('write_run_metadata_file', True)),
         field_partition_options=cfg.get('field_partition'),
     )
+    generate_configured_interrows(results, cfg, talhao_path, base_dir)
     print('Fluxo train_infer concluído.')
+    return results
 
 
 def infer_post_command(cfg, base_dir=None):
@@ -729,8 +680,8 @@ def infer_post_command(cfg, base_dir=None):
         profile=cfg.get('profile', 'tiro_reto'),
         calc_entrelinhas=bool(cfg.get('calc_entrelinhas', False)),
         extend_to_boundary=cfg.get('extend_to_boundary'),
-        min_row_spacing_m=float(cfg.get('min_row_spacing_m', 4.0)),
-        max_row_spacing_m=float(cfg.get('max_row_spacing_m', 8.5)),
+        min_row_spacing_m=float(cfg.get('min_row_spacing_m', DEFAULTS.min_row_spacing)),
+        max_row_spacing_m=float(cfg.get('max_row_spacing_m', DEFAULTS.max_row_spacing)),
         logger=print,
         centerline_method=cfg.get('centerline_method', 'skeleton_v2'),
         merge_method=cfg.get('merge_method', 'spatial_cost'),
@@ -751,21 +702,7 @@ def infer_post_command(cfg, base_dir=None):
         field_partition_options=cfg.get('field_partition'),
     )
 
-    if bool(cfg.get('calc_entrelinhas', False)):
-        if not bool(cfg.get('export_as_lines', False)):
-            raise ValueError('Para calcular entrelinhas, configure também export_as_lines: true.')
-        lines_path = results.get('geojson')
-        interrows_path, interrows_count = generate_interrows(
-            lines_path=lines_path,
-            talhao_path=results.get('talhoes_geojson') or talhao_path,
-            output_dir=os.path.dirname(lines_path),
-            min_spacing=float(cfg.get('min_row_spacing_m', 4.0)),
-            max_spacing=float(cfg.get('max_row_spacing_m', 8.5)),
-            base_dir=base_dir or os.path.dirname(os.path.abspath(__file__)),
-            max_bridge_gap=float(cfg.get('interrow_max_bridge_gap_m', 0.75)),
-        )
-        results['entrelinhas_geojson'] = interrows_path
-        results['num_entrelinhas'] = interrows_count
+    generate_configured_interrows(results, cfg, talhao_path, base_dir)
     print('Fluxo infer_post concluído.')
     return results
 
@@ -849,19 +786,15 @@ def resultado_command(cfg, base_dir=None):
             elif output_stem.lower().startswith('rota_bordadura_'):
                 output_stem = cfg.get('route_output_name', output_stem)
             for companion in os.listdir(os.path.dirname(shp_path)):
-                if os.path.splitext(companion)[0] != os.path.basename(stem):
+                companion_stem, extension = os.path.splitext(companion)
+                if (companion_stem != os.path.basename(stem)
+                        or extension.lower() not in SHAPEFILE_EXTENSIONS):
                     continue
                 source = os.path.join(os.path.dirname(shp_path), companion)
                 target_name = output_stem + os.path.splitext(companion)[1]
                 target = os.path.join(final_output_dir, target_name)
                 shutil.copy2(source, target)
                 copied.add(target)
-
-        metadata_path = os.path.join(os.path.dirname(results['geojson']), 'separacao_metadata.json')
-        if os.path.isfile(metadata_path):
-            target = os.path.join(final_output_dir, 'separacao_metadata.json')
-            shutil.copy2(metadata_path, target)
-            copied.add(target)
 
         # Remove this retired product from earlier runs of the same delivery.
         for filename in os.listdir(final_output_dir):
@@ -871,10 +804,19 @@ def resultado_command(cfg, base_dir=None):
                     or filename.lower() == 'talhoes_separados.shp.xml'):
                 os.remove(os.path.join(final_output_dir, filename))
 
+        # Retire metadata exported by earlier versions; diagnostics remain in
+        # temporary processing directories, outside the Shapefile delivery.
+        for name in ('separacao_metadata.json', 'entrelinhas_diagnostico.json'):
+            path = os.path.join(final_output_dir, name)
+            if os.path.isfile(path):
+                os.remove(path)
+
         restricted_path = cfg.get('area_restrita_path')
         if restricted_path:
-            if not os.path.isfile(restricted_path):
-                raise FileNotFoundError(f'Área restrita não encontrada: {restricted_path}')
+            restricted_paths = restricted_path if isinstance(restricted_path, (list, tuple)) else [restricted_path]
+            for path in restricted_paths:
+                if not os.path.isfile(path):
+                    raise FileNotFoundError(f'Área restrita não encontrada: {path}')
             restricted_shp = export_restricted_area_shapefile(restricted_path, final_output_dir)
             restricted_stem = os.path.splitext(os.path.basename(restricted_shp))[0]
             copied.update(os.path.join(final_output_dir, name)
@@ -882,6 +824,7 @@ def resultado_command(cfg, base_dir=None):
                           if os.path.splitext(name)[0] == restricted_stem)
 
     print(f'Fluxo resultado concluído. {len(copied)} arquivo(s) Shapefile e auxiliares em: {final_output_dir}')
+    return sorted(path for path in copied if os.path.splitext(path)[1].lower() == '.shp')
 
 def post_only_command(cfg, base_dir=None):
     cfg = wrap_with_defaults(cfg)
@@ -906,7 +849,7 @@ def post_only_command(cfg, base_dir=None):
     path_linhas = normalize_path(cfg.get('path_linhas'), base_dir)
 
     print(f'Executando pós-processamento sobre máscara existente [Perfil: {cfg.get("profile", "tiro_reto")}]...')
-    run_postprocessing(
+    results = run_postprocessing(
         prob_map=prob_map,
         transform=transform,
         crs=crs,
@@ -922,8 +865,8 @@ def post_only_command(cfg, base_dir=None):
         profile=cfg.get('profile', 'tiro_reto'),
         calc_entrelinhas=bool(cfg.get('calc_entrelinhas', False)),
         extend_to_boundary=cfg.get('extend_to_boundary'),
-        min_row_spacing_m=float(cfg.get('min_row_spacing_m', 4.0)),
-        max_row_spacing_m=float(cfg.get('max_row_spacing_m', 8.5)),
+        min_row_spacing_m=float(cfg.get('min_row_spacing_m', DEFAULTS.min_row_spacing)),
+        max_row_spacing_m=float(cfg.get('max_row_spacing_m', DEFAULTS.max_row_spacing)),
         logger=print,
         centerline_method=cfg.get('centerline_method', 'skeleton_v2'),
         merge_method=cfg.get('merge_method', 'spatial_cost'),
@@ -942,7 +885,9 @@ def post_only_command(cfg, base_dir=None):
         parent_fields=talhao_gdf,
         field_partition_options=cfg.get('field_partition'),
     )
+    generate_configured_interrows(results, cfg, talhao_path, base_dir)
     print('Fluxo post_only concluído.')
+    return results
 
 
 def main():
@@ -988,4 +933,8 @@ def main():
         sys.exit(1)
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except NoDetectedLinesError as exc:
+        print(f'[ERRO] {exc}', file=sys.stderr)
+        sys.exit(1)

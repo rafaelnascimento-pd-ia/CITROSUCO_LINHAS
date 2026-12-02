@@ -5,6 +5,9 @@
 # Entradas, saídas e resultados de inferência
 /inferencia/
 /inferencia_teste_rafael_1/
+/executar/
+/complemento_manual_91007/
+*.log
 /Gerar_bordadura/saida_*/
 /Gerar_bordadura/MDT.tif
 

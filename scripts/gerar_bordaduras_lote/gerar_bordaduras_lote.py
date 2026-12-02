@@ -70,6 +70,10 @@ def make_bordadura_route(poly):
     polygons = list(poly.geoms) if poly.geom_type == 'MultiPolygon' else [poly]
     rings = [list(part.exterior.coords) for part in polygons if part.geom_type == 'Polygon']
     rings = [coords for coords in rings if len(coords) >= 2 and all(len(c) >= 3 for c in coords)]
+    if len(rings) == 1:
+        ring = rings[0]
+        midpoint = len(ring) // 2
+        rings = [ring[:midpoint + 1], ring[midpoint:]]
     return MultiLineString(rings) if rings else None
 
 def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, buffer_distance,
@@ -89,15 +93,10 @@ def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, b
     # Reprojetar para o CRS métrico
     gdf_talhao_m = gdf_talhao.to_crs(metric_crs)
     
-    # 2. Aplicar buffer (padrão 7.0 metros)
-    if 'field_id' in gdf_talhao_m.columns:
-        # Import from the repository when launched as a standalone script.
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        from src.field_partition import build_borders
-        gdf_talhao_m = build_borders(gdf_talhao_m, buffer_distance,
-                                    resolution=partition_resolution, max_cells=partition_max_cells)
-    else:
-        gdf_talhao_m['geometry'] = gdf_talhao_m.geometry.buffer(buffer_distance)
+    # Buffer vetorial por talhão, com sobreposição permitida.
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    from src.field_partition import build_borders
+    gdf_talhao_m = build_borders(gdf_talhao_m, buffer_distance)
 
     # Explodir para Single Part
     if 'field_id' not in gdf_talhao_m.columns:
@@ -192,7 +191,7 @@ def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, b
     gdf_talhao_proj['mean_z'] = mean_zs
     
     # 5. Reprojetar para WGS84 e salvar
-    from shapely import make_valid
+    from shapely import force_2d, make_valid
     gdf_out = gdf_talhao_proj.to_crs("EPSG:4326")
     if 'field_id' in gdf_out.columns:
         from src.field_partition import project_polygons
@@ -203,14 +202,21 @@ def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, b
         gdf_out = gdf_out.explode(index_parts=False)
     gdf_out.to_file(output_path, encoding="UTF-8")
 
-    # A rota acompanha o contorno externo do buffer, preservando as cotas Z
-    # amostradas no MDT e o CRS WGS84 do polígono de bordadura.
-    route_geometries = [make_bordadura_route(geom) for geom in gdf_talhao_proj.geometry]
+    # A rota acompanha a bordadura pelo meio da faixa de manobra.
+    route_polygons = gpd.GeoSeries(force_2d(gdf_out.geometry.array), crs=gdf_out.crs).to_crs(metric_crs)
+    route_polygons = route_polygons.buffer(-buffer_distance / 2).to_crs(src_mdt.crs)
+    route_geometries = []
+    for polygon in route_polygons:
+        if polygon.is_empty:
+            raise ValueError('A bordadura ficou sem área após o recuo da rota.')
+        parts = polygon.geoms if polygon.geom_type == 'MultiPolygon' else [polygon]
+        elevated = MultiPolygon([make_polygon_3d(part, src_mdt) for part in parts])
+        route_geometries.append(make_bordadura_route(elevated))
     route_indices = [i for i, geom in enumerate(route_geometries) if geom is not None]
     if route_indices:
-        route_gdf = gdf_talhao_proj.iloc[route_indices][id_columns].copy()
+        route_gdf = gdf_out.iloc[route_indices][id_columns].copy()
         route_gdf = gpd.GeoDataFrame(route_gdf, geometry=[route_geometries[i] for i in route_indices],
-                                    crs=gdf_talhao_proj.crs).to_crs("EPSG:4326")
+                                    crs=src_mdt.crs).to_crs(gdf_out.crs)
         route_path = os.path.join(
             os.path.dirname(output_path),
             f"ROTA_BORDADURA_{os.path.basename(output_path).replace('BORDADURA_', '').rsplit('.', 1)[0]}.shp"

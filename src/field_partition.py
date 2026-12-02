@@ -18,7 +18,7 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from shapely import line_interpolate_point, make_valid
-from shapely.geometry import LineString, shape
+from shapely.geometry import LineString, Polygon, shape
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from skimage.segmentation import watershed
@@ -354,7 +354,9 @@ def partition_lines(lines_gdf, parents_gdf, options=None, min_spacing=4.0, max_s
         clipped_gdf = gpd.GeoDataFrame(columns=["parent_id", "field_id", "row_id", "length_m", "area_m2", "geometry"],
                                        geometry="geometry", crs=parents.crs)
     _validate_partition(fields_gdf, parents)
-    return clipped_gdf.to_crs(lines_gdf.crs), project_polygons(fields_gdf, parents_gdf.crs), diagnostics
+    # Keep the validated metric geometry authoritative. Repairing it after a
+    # geographic round trip can cut off thin regions at touching boundaries.
+    return clipped_gdf.to_crs(lines_gdf.crs), fields_gdf, diagnostics
 
 
 def _validate_partition(fields, parents):
@@ -379,8 +381,9 @@ def export_partition(lines_gdf, parents_gdf, output_dir, options=None, min_spaci
     rows, fields, diagnostics = partition_lines(lines_gdf, parents_gdf, options, min_spacing, max_spacing, logger)
     os.makedirs(output_dir, exist_ok=True)
     fields_path = os.path.join(output_dir, "talhoes_separados.geojson")
-    fields = project_polygons(fields, 4326)
-    fields.to_file(fields_path, driver="GeoJSON")
+    # This is an internal working file; all consumers read and reproject its
+    # declared CRS. Preserve metric coordinates until the final delivery.
+    fields.to_file(fields_path, driver="GeoJSON", COORDINATE_PRECISION=17)
     shp_dir = os.path.join(output_dir, "shp")
     os.makedirs(shp_dir, exist_ok=True)
     # Stable short field names avoid Shapefile's ten-character truncation.
@@ -392,36 +395,13 @@ def export_partition(lines_gdf, parents_gdf, output_dir, options=None, min_spaci
 
 
 def build_borders(fields_gdf, distance, resolution=1.0, max_cells=4_000_000):
-    """Allocate external buffers jointly; an internal cut never invades a sibling.
-
-    These are geometric boundary routes, not proof of an available driving lane.
-    Existing holes are subtracted even when a positive buffer would close them.
-    """
+    """Buffer each field independently while preserving its original holes."""
     if distance < 0:
         raise ValueError("Distância da bordadura deve ser não negativa.")
-    if resolution <= 0 or max_cells < 1:
-        raise ValueError("Resolução e limite de células da bordadura devem ser positivos.")
     fields = metric_frame(fields_gdf).reset_index(drop=True)
-    original = unary_union(list(fields.geometry))
-    holes = [shape({"type": "Polygon", "coordinates": [list(ring.coords)]})
-             for poly in parts(original, "Polygon") for ring in poly.interiors]
-    expanded = unary_union(list(fields.geometry.buffer(distance))).difference(unary_union(holes))
-    if distance == 0 or len(fields) == 1:
-        fields.geometry = [_polygonal(geom.buffer(distance).difference(unary_union(holes))) for geom in fields.geometry]
-        return project_polygons(fields, fields_gdf.crs)
-    partition = {}
-    tree = STRtree(list(fields.geometry))
-    for component in parts(expanded, "Polygon"):
-        indices = tree.query(component, predicate="intersects")
-        transform, mask = _grid(component, resolution, max_cells)
-        markers = rasterio.features.rasterize([(fields.geometry.iloc[i], int(i) + 1) for i in indices],
-                                             out_shape=mask.shape, transform=transform, dtype="int32")
-        # A narrow field must not silently disappear at the chosen resolution.
-        if len(np.unique(markers[markers > 0])) != len(indices):
-            raise ValueError("Resolução da bordadura omitiu um talhão; reduza grid_resolution_m.")
-        for label, geom in _polygon_partition(component, markers, transform, mask).items():
-            partition[label] = partition[label].union(geom) if label in partition else geom
-    external = expanded.difference(original)
-    fields.geometry = [_polygonal(geom.union(partition[i + 1].intersection(external))) for i, geom in enumerate(fields.geometry)]
-    _validate_partition(fields, gpd.GeoDataFrame(geometry=[expanded], crs=fields.crs))
+    buffered = []
+    for geom in fields.geometry:
+        holes = [Polygon(ring) for poly in parts(geom, "Polygon") for ring in poly.interiors]
+        buffered.append(_polygonal(geom.buffer(distance).difference(unary_union(holes))))
+    fields.geometry = buffered
     return project_polygons(fields, fields_gdf.crs)

@@ -545,11 +545,13 @@ def run_segmented_inference_pipeline(raster_path, talhao_path, checkpoint_path, 
     fields_path = None
     if all_fields_gdfs:
         from src.field_partition import _validate_partition, metric_frame, project_polygons
-        combined_fields = gpd.GeoDataFrame(pd.concat(all_fields_gdfs, ignore_index=True), crs="EPSG:4326")
         metric_parents = metric_frame(talhao_gdf)
-        _validate_partition(project_polygons(combined_fields, metric_parents.crs), metric_parents)
+        combined_fields = gpd.GeoDataFrame(pd.concat(
+            [project_polygons(fields, metric_parents.crs) for fields in all_fields_gdfs],
+            ignore_index=True), crs=metric_parents.crs)
+        _validate_partition(combined_fields, metric_parents)
         fields_path = os.path.join(final_output_dir, "talhoes_separados.geojson")
-        combined_fields.to_file(fields_path, driver="GeoJSON")
+        combined_fields.to_file(fields_path, driver="GeoJSON", COORDINATE_PRECISION=17)
         os.makedirs(shp_dir, exist_ok=True)
         combined_fields[["parent_id", "field_id", "area_m2", "angle_deg", "n_rows", "support_m", "geometry"]].to_file(
             os.path.join(shp_dir, "TALHOES_SEPARADOS.shp"), encoding="UTF-8")

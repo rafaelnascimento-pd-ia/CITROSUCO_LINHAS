@@ -15,6 +15,7 @@ from shapely.ops import unary_union, substring
 from shapely.strtree import STRtree
 from skimage.morphology import skeletonize
 import networkx as nx
+from src.spatial import metric_probability_grid
 
 from src.evaluation import (
     compute_center_error,
@@ -1252,6 +1253,9 @@ def run_postprocessing(prob_map, transform, crs, talhao_geom=None, output_dir="d
     Executa o fluxo limpo, fiel e robusto de pos-processamento, thresholding, vetorizacao e extracao das linhas.
     """
     t_start = time.time()
+    prob_map, transform, crs, talhao_geom = metric_probability_grid(
+        prob_map, transform, crs, talhao_geom, logger=logger
+    )
     profile = str(profile or "tiro_reto").strip().lower()
 
     logger(f"Iniciando pos-processamento [Perfil: {profile.upper()}]...")
