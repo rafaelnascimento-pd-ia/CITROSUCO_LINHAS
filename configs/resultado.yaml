@@ -1,17 +1,15 @@
-# Fluxo completo para o dataset 86508 (curvas).
-# Uso: python main.py resultado --config configs/resultado.yaml
-
-gpkg_path: inferencia/86508/86508.gpkg
-talhao_path: inferencia/86508/shape (1).geojson
-# Opcional: caminho do GeoJSON ou SHP (com .shx/.dbf/.prj) da área restrita.
+gpkg_path: executar/MaisTalhao/segundaLeva/Talhao_FID_079/Orto.vrt
+talhao_path: executar/MaisTalhao/segundaLeva/Talhao_FID_079/Talhao.shp
 area_restrita_path: null
 
 data_dir: data
 models_dir: models
 checkpoint_path: models/best_model_20260903_184958_9orthos.pth
-output_dir: inferencia/86508/resultado
-lines_output_name: LINHAS_86508
-route_output_name: ROTA_BORDADURA_86508
+
+output_dir: executar/MaisTalhao/segundaLeva/Talhao_FID_079/Resultado
+lines_output_name: LINHAS_FID_079
+route_output_name: ROTA_BORDADURA_FID_079
+
 max_line_vertices: 80
 line_simplify_tolerance_m: 0.1
 route_smoothing_radius_m: 0.5
@@ -26,28 +24,25 @@ threshold: 0.35
 min_area_m2: 5.0
 close_size: 7
 open_size: 2
+
 skip_postprocess: false
 export_as_lines: true
 profile: curva
 calc_entrelinhas: true
 ajuste_pontas_inspector: true
 setorizar_transicoes_inviaveis: true
-# Recuo máximo por ponta, usado apenas se a divisão simples não passar
-# na validação completa do Inspector.
 setores_recuo_maximo_m: 115.0
+
 min_row_spacing_m: 4.0
 max_row_spacing_m: 8.5
 
 # Reconstrução de entrelinhas completas por talhão.
 interrow_completion_mode: complete
-interrow_spacing_m: null  # Medido das vizinhas; informe 7.0 para uma linha guia.
+interrow_spacing_m: null
 interrow_boundary_margin_m: 1.65
 interrow_max_deviation_m: 1.25
 
-
-# Separação espacial por orientação local. 0° e 180° são equivalentes.
-# 20° reutiliza a escala angular do paralelismo já adotada na deduplicação.
-# As distâncias são derivadas do espaçamento medido entre fileiras.
+# Separação espacial por orientação local.
 field_partition:
   enabled: true
   angle_tolerance_deg: 20.0
@@ -57,6 +52,6 @@ field_partition:
   grid_resolution_m: 1.0
   max_grid_cells: 8000000
 
-# MDT informado para a geração da bordadura.
-mdt_path: Gerar_bordadura/MDT.tif
+# Geração da bordadura.
+mdt_path: executar/91007_corrigido_MDT.tif
 bordadura_buffer_distance: 6.5
