@@ -192,6 +192,7 @@ def generate_interrows(
     spacing_m=DEFAULTS.spacing_m, boundary_margin_m=DEFAULTS.boundary_margin_m,
     max_deviation_m=DEFAULTS.max_deviation_m, exclusion_paths=None,
     exclusion_margin_m=DEFAULTS.exclusion_margin_m, input_kind=DEFAULTS.input_kind,
+    maneuver_border_buffer_m=7.0, adjust_maneuvers=True,
 ):
     """Generate interrows in this process; retain the existing caller interface."""
     options = replace(DEFAULTS, min_row_spacing=min_spacing, max_row_spacing=max_spacing,
@@ -201,7 +202,9 @@ def generate_interrows(
         exclusion_margin_m=exclusion_margin_m)
     paths = exclusion_paths if isinstance(exclusion_paths, (list, tuple)) else [exclusion_paths]
     return run_interrows(lines_path, talhao_path, output_dir, options=options,
-                         exclusion_paths=[path for path in paths if path])
+                         exclusion_paths=[path for path in paths if path],
+                         maneuver_border_buffer_m=maneuver_border_buffer_m,
+                         adjust_maneuvers=adjust_maneuvers)
 
 
 def generate_configured_interrows(results, cfg, talhao_path, base_dir=None):
@@ -226,6 +229,8 @@ def generate_configured_interrows(results, cfg, talhao_path, base_dir=None):
         input_kind='interrows' if reviewed_path else DEFAULTS.input_kind,
         exclusion_paths=cfg.get('area_restrita_path'),
         exclusion_margin_m=float(cfg.get('area_restrita_margem_seguranca_m', DEFAULTS.exclusion_margin_m)),
+        maneuver_border_buffer_m=float(cfg.get('bordadura_buffer_distance', 7.0)),
+        adjust_maneuvers=not cfg.get('_defer_headland_adjustment', False),
     )
     results.update(entrelinhas_geojson=path, num_entrelinhas=count)
     return results
@@ -241,19 +246,46 @@ def normalize_result_shapefiles(
     route_simplify_tolerance_m=0.035,
     max_boundary_vertices=100,
     boundary_simplify_tolerance_m=0.1,
+    headland_report=None,
+    distance_sectors=None,
+    sector_alignment_max_trim_m=None,
 ):
-    """Define geometrias 3D finais e grava os shapefiles em WGS84/UTF-8."""
+    """Define geometrias 3D finais, valida Z e grava em WGS84/UTF-8."""
+    z_reports = []
+    headland_layers = {}
+    negative_z_count = 0
     with rasterio.open(mdt_path) as mdt:
         to_mdt_cache = {}
         to_wgs84 = Transformer.from_crs(mdt.crs, 'EPSG:4326', always_xy=True)
 
         def elevated_wgs84(coord, source_transformer):
+            nonlocal negative_z_count
             x, y = source_transformer.transform(coord[0], coord[1])
             value = float(next(mdt.sample([(x, y)]))[0])
             if not value or not (value == value) or (mdt.nodata is not None and value == mdt.nodata):
                 value = 0.0
+            if value < 0.0:
+                negative_z_count += 1
             lon, lat = to_wgs84.transform(x, y)
-            return (lon, lat, value)
+            # Normalize negative terrain elevations at their source, while
+            # constructing the final 3D coordinate (before any SHP is written).
+            return (lon, lat, abs(value))
+
+        def coordinate_z_values(geom):
+            if geom is None or geom.is_empty:
+                return
+            if hasattr(geom, 'geoms'):
+                for child in geom.geoms:
+                    yield from coordinate_z_values(child)
+            elif hasattr(geom, 'exterior'):
+                for ring in [geom.exterior, *geom.interiors]:
+                    for coord in ring.coords:
+                        if len(coord) > 2:
+                            yield float(coord[2])
+            elif hasattr(geom, 'coords'):
+                for coord in geom.coords:
+                    if len(coord) > 2:
+                        yield float(coord[2])
 
         def line_parts(geom):
             if geom.geom_type == 'LineString':
@@ -299,6 +331,7 @@ def normalize_result_shapefiles(
                     source_transformer = to_mdt_cache[crs_key]
                     output_geometries = []
                     anchors = []
+                    negative_z_count = 0
 
                     for geom in gdf.geometry:
                         if geom is None or geom.is_empty:
@@ -328,39 +361,66 @@ def normalize_result_shapefiles(
                             anchors.append(parts[0][0] if parts else None)
 
                     if is_line:
-                        valid_coords = [
-                            coord[:2]
-                            for geom in output_geometries if geom is not None
-                            for line in line_parts(geom) for coord in line.coords
-                        ]
-                        if len(valid_coords) >= 2:
-                            centered = np.asarray(valid_coords, dtype=float)
-                            _, _, vectors = np.linalg.svd(centered - centered.mean(axis=0), full_matrices=False)
-                            direction = vectors[0]
-                            if direction[0] < 0 or (abs(direction[0]) < 1e-12 and direction[1] < 0):
-                                direction = -direction
+                        order_source = gpd.GeoDataFrame(
+                            geometry=output_geometries, crs='EPSG:4326'
+                        )
+                        order_crs = order_source.estimate_utm_crs()
+                        order_geometries = list(order_source.to_crs(order_crs).geometry)
+                        # Match jav_plan_inspector: length-weighted undirected
+                        # mean of each feature's endpoint direction (doubled
+                        # angles make reversed lines agree).
+                        vectors, weights = [], []
+                        for geom in order_geometries:
+                            if geom is None or geom.is_empty:
+                                continue
+                            coords = [
+                                coord[:2]
+                                for line in line_parts(geom)
+                                for coord in line.coords
+                            ]
+                            if len(coords) < 2:
+                                continue
+                            vector = np.asarray(coords[-1], dtype=float) - np.asarray(coords[0], dtype=float)
+                            weight = float(np.linalg.norm(vector))
+                            if weight > 1e-9:
+                                vectors.append(vector)
+                                weights.append(weight)
+                        if vectors:
+                            angles = np.arctan2(np.asarray(vectors)[:, 1], np.asarray(vectors)[:, 0])
+                            axis_angle = 0.5 * np.arctan2(
+                                np.sum(np.asarray(weights) * np.sin(2 * angles)),
+                                np.sum(np.asarray(weights) * np.cos(2 * angles)),
+                            ) % np.pi
+                            direction = np.array([np.cos(axis_angle), np.sin(axis_angle)])
                         else:
                             direction = np.array([1.0, 0.0])
                         across = np.array([-direction[1], direction[0]])
 
                         records = []
-                        for idx, geom in enumerate(output_geometries):
-                            if geom is None:
+                        for idx, (geom, order_geom) in enumerate(zip(output_geometries, order_geometries)):
+                            if geom is None or order_geom is None:
                                 records.append((float('inf'), idx, None, None))
                                 continue
                             parts = []
-                            for line in line_parts(geom):
+                            for line, order_line in zip(line_parts(geom), line_parts(order_geom)):
                                 coords = list(line.coords)
-                                start_proj = np.dot(np.asarray(coords[0][:2]), direction)
-                                end_proj = np.dot(np.asarray(coords[-1][:2]), direction)
+                                order_coords = list(order_line.coords)
+                                start_proj = np.dot(np.asarray(order_coords[0][:2]), direction)
+                                end_proj = np.dot(np.asarray(order_coords[-1][:2]), direction)
                                 if end_proj < start_proj:
                                     coords.reverse()
-                                parts.append(coords)
-                            parts.sort(key=lambda coords: float(np.mean([np.dot(np.asarray(c[:2]), across) for c in coords])))
-                            normalized = linemerge(MultiLineString(parts))
-                            all_coords = [coord for part in parts for coord in part]
-                            order_key = float(np.mean([np.dot(np.asarray(c[:2]), across) for c in all_coords]))
-                            records.append((order_key, idx, normalized, parts[0][0] if parts else None))
+                                    order_coords.reverse()
+                                parts.append((coords, order_coords))
+                            parts.sort(key=lambda part: float(np.mean([
+                                np.dot(np.asarray(c[:2]), across) for c in part[1]
+                            ])))
+                            normalized = linemerge(MultiLineString([part[0] for part in parts]))
+                            midpoint = 0.5 * (
+                                np.asarray(parts[0][1][0][:2], dtype=float)
+                                + np.asarray(parts[-1][1][-1][:2], dtype=float)
+                            ) if parts else np.zeros(2)
+                            order_key = float(np.dot(midpoint, across))
+                            records.append((order_key, idx, normalized, parts[0][0][0] if parts else None))
 
                         records.sort(key=lambda item: item[0])
                         output_geometries = [item[2] for item in records]
@@ -462,7 +522,107 @@ def normalize_result_shapefiles(
                         gdf['line_order'] = range(1, len(gdf) + 1)
                         delivery_columns.append('line_order')
                     gdf = gdf[delivery_columns + [gdf.geometry.name]]
-                    gdf.to_file(path, driver='ESRI Shapefile', encoding='UTF-8')
+                    z_values = [z for geom in gdf.geometry for z in coordinate_z_values(geom)]
+                    z_range = (min(z_values), max(z_values)) if z_values else None
+                    z_reports.append({
+                        'name': filename,
+                        'role': 'border' if is_boundary else ('rows' if is_line and not is_route else None),
+                        'range': z_range,
+                        'zero_count': sum(z == 0.0 for z in z_values),
+                        'vertex_count': len(z_values),
+                        'negative_corrected': negative_z_count,
+                    })
+                    role = ('border' if is_boundary else 'route' if is_route else
+                            'rows' if upper_name.startswith('PREDICAO_ENTRELINHAS') else None)
+                    if headland_report is not None and role is not None:
+                        headland_layers.setdefault(role, []).append((path, gdf))
+                    else:
+                        gdf.to_file(path, driver='ESRI Shapefile', encoding='UTF-8')
+
+    if headland_report is not None:
+        layers = {role: entries[0][1] for role, entries in headland_layers.items()
+                  if len(entries) == 1}
+        if layers.keys() == {'rows', 'border', 'route'}:
+            from src.border_route import smooth_border_route
+
+            layers['route'], route_message = smooth_border_route(
+                layers['border'], layers['route'], max_vertices=min(80, max_line_vertices),
+            )
+            route_path, _ = headland_layers['route'][0]
+            headland_layers['route'][0] = (route_path, layers['route'])
+            headland_report.append(route_message)
+
+            if distance_sectors is not None:
+                from src.distance_sectors import plan_distance_sectors
+
+                plan, messages = plan_distance_sectors(
+                    **layers, max_route_vertices=max_line_vertices,
+                    alignment_max_trim_m=sector_alignment_max_trim_m,
+                )
+                headland_report.extend(messages)
+                if plan is not None:
+                    sector_rows, sector_route = plan
+                    distance_sectors.update(rows=sector_rows, border=layers['border'],
+                                            route=sector_route)
+
+            from src.headland_adjustment import adjust_headlands
+
+            if not distance_sectors:
+                adjusted, messages = adjust_headlands(**layers)
+                headland_report.extend(messages)
+                rows_path, _ = headland_layers['rows'][0]
+                headland_layers['rows'][0] = (rows_path, adjusted)
+        else:
+            headland_report.append('Ajuste indisponível: exige uma camada de linhas, bordadura e rota.')
+        if not distance_sectors:
+            for entries in headland_layers.values():
+                for path, frame in entries:
+                    frame.to_file(path, driver='ESRI Shapefile', encoding='UTF-8')
+
+    # Match jav_plan_inspector's Z_SUSPECT thresholds on the in-memory
+    # geometries used for export. Negative values were normalized above.
+    suspect = any(
+        item['range'] and (
+            item['range'] == (0.0, 0.0)
+            or (item['range'][0] == 0.0 and item['range'][1] > 10.0)
+        )
+        for item in z_reports
+    )
+    messages = []
+    for item in z_reports:
+        z_range = item['range']
+        if item['negative_corrected']:
+            messages.append(
+                f'{item["name"]}: {item["negative_corrected"]} vértice(s) com altitude negativa '
+                'corrigidos com abs(z) durante a geração das geometrias.'
+            )
+        if not z_range:
+            continue
+        label = 'bordadura' if item['role'] == 'border' else 'linhas'
+        name = item['name']
+        if z_range == (0.0, 0.0):
+            messages.append(f'{name}: Z zerado em todos os {item["vertex_count"]} vértices; análise manual necessária.')
+        elif z_range[0] == 0.0 and z_range[1] > 10.0:
+            messages.append(f'{name}: Z parcialmente zerado em {item["zero_count"]} vértice(s), intervalo de 0 a {z_range[1]:.0f} m; análise manual necessária.')
+        if item['role'] in ('border', 'rows') and z_range[0] < 0.0:
+            # Defensive: all Z values sourced from the MDT have abs applied.
+            messages.append(f'{name}: altitude negativa persistente na camada de {label}; análise manual necessária.')
+    border_ranges = [i['range'] for i in z_reports if i['role'] == 'border' and i['range']]
+    row_ranges = [i['range'] for i in z_reports if i['role'] == 'rows' and i['range']]
+    if border_ranges and row_ranges and not suspect:
+        b_low = min(r[0] for r in border_ranges)
+        b_high = max(r[1] for r in border_ranges)
+        r_low = min(r[0] for r in row_ranges)
+        r_high = max(r[1] for r in row_ranges)
+        apart = max(b_low - r_high, r_low - b_high)
+        if apart > 100.0:
+            messages.append(
+                f'{", ".join(i["name"] for i in z_reports if i["role"] == "border")} / '
+                f'{", ".join(i["name"] for i in z_reports if i["role"] == "rows")}: '
+                f'Divergência entre bordadura ({b_low:.0f}–{b_high:.0f} m) e linhas '
+                f'({r_low:.0f}–{r_high:.0f} m), diferença de {apart:.0f} m; análise manual necessária.'
+            )
+    return messages
 
 
 def train_multi_command(cfg, base_dir=None):
@@ -714,10 +874,46 @@ def infer_post_command(cfg, base_dir=None):
     return results
 
 
+def export_distance_sectors(sectors, cfg, output_dir, headland_report, z_report):
+    from uuid import uuid4
+
+    ensure_dir(output_dir)
+    target = os.path.join(output_dir, f'Setores_validados_{uuid4().hex[:12]}')
+    relative_paths = []
+    with tempfile.TemporaryDirectory(prefix='.setores_', dir=output_dir) as workspace:
+        staged = ensure_dir(os.path.join(workspace, 'entrega'))
+        for number, rows in enumerate(sectors['rows'], 1):
+            folder = f'SETOR_{number:02d}'
+            ensure_dir(os.path.join(staged, folder))
+            for name, frame in (
+                (cfg.get('lines_output_name', 'Linhas'), rows),
+                ('BORDADURA_talhao', sectors['border']),
+                (cfg.get('route_output_name', 'ROTA_BORDADURA'), sectors['route']),
+            ):
+                relative = os.path.join(folder, name + '.shp')
+                frame.to_file(os.path.join(staged, relative), driver='ESRI Shapefile',
+                              encoding='UTF-8', index=False)
+                relative_paths.append(relative)
+        for name, title, lines in (
+            ('relatorio_turn_unsure.txt', 'Revalidação final da setorização por transições', headland_report),
+            ('relatorio_z_suspect.txt', 'Relatório de validação Z_SUSPECT', z_report),
+        ):
+            with open(os.path.join(staged, name), 'w', encoding='utf-8') as report:
+                report.write('\n'.join([title, *lines]) + '\n')
+        os.rename(staged, target)
+    print(f'Entrega validada em {len(sectors["rows"])} setores: {target}')
+    return [os.path.join(target, path) for path in relative_paths]
+
+
 def resultado_command(cfg, base_dir=None):
     """Gera os shapefiles finais juntos em uma única pasta de saída."""
     cfg = wrap_with_defaults(cfg)
     cfg = normalize_config_paths(cfg, base_dir)
+    distance_sectors = {} if cfg.get('setorizar_transicoes_inviaveis', False) else None
+    validate_headlands = cfg.get('ajuste_pontas_inspector', False) or distance_sectors is not None
+    final_headland_report = [] if validate_headlands else None
+    if final_headland_report is not None and (cfg.get('area_restrita_path') or not cfg.get('calc_entrelinhas')):
+        raise ValueError('A validação final de manobras exige entrelinhas e um projeto sem área restrita.')
 
     talhao_path = normalize_path(cfg.get('talhao_path'), base_dir)
     mdt_path = normalize_path(cfg.get('mdt_path'), base_dir)
@@ -739,6 +935,7 @@ def resultado_command(cfg, base_dir=None):
         bordadura_dir = os.path.join(staging_dir, 'bordaduras')
         staged_cfg = dict(cfg)
         staged_cfg['output_dir'] = inference_dir
+        staged_cfg['_defer_headland_adjustment'] = final_headland_report is not None
 
         results = infer_post_command(staged_cfg, base_dir=base_dir)
 
@@ -760,7 +957,7 @@ def resultado_command(cfg, base_dir=None):
         print('=== Gerando bordadura do talhão com altitude do MDT ===')
         subprocess.run(command, check=True)
 
-        normalize_result_shapefiles(
+        z_report_messages = normalize_result_shapefiles(
             (inference_dir, bordadura_dir),
             mdt_path,
             max_line_vertices=int(cfg.get('max_line_vertices', 80)),
@@ -770,7 +967,13 @@ def resultado_command(cfg, base_dir=None):
             route_simplify_tolerance_m=float(cfg.get('route_simplify_tolerance_m', 0.035)),
             max_boundary_vertices=int(cfg.get('max_boundary_vertices', 100)),
             boundary_simplify_tolerance_m=float(cfg.get('boundary_simplify_tolerance_m', 0.1)),
+            headland_report=final_headland_report,
+            distance_sectors=distance_sectors,
+            sector_alignment_max_trim_m=cfg.get('setores_recuo_maximo_m'),
         )
+        if distance_sectors:
+            return export_distance_sectors(distance_sectors, cfg, final_output_dir,
+                                           final_headland_report, z_report_messages)
 
         shp_paths = []
         for search_root in (inference_dir, bordadura_dir):
@@ -784,7 +987,10 @@ def resultado_command(cfg, base_dir=None):
         if not shp_paths:
             raise FileNotFoundError('O fluxo terminou sem gerar arquivos Shapefile.')
 
+        # A pasta de entrega pode ter sido removida durante a inferência.
+        ensure_dir(final_output_dir)
         copied = set()
+        report_name_map = {}
         for shp_path in shp_paths:
             stem = os.path.splitext(shp_path)[0]
             output_stem = os.path.basename(stem)
@@ -792,6 +998,7 @@ def resultado_command(cfg, base_dir=None):
                 output_stem = cfg.get('lines_output_name', 'Linhas')
             elif output_stem.lower().startswith('rota_bordadura_'):
                 output_stem = cfg.get('route_output_name', output_stem)
+            report_name_map[os.path.basename(shp_path)] = output_stem + '.shp'
             for companion in os.listdir(os.path.dirname(shp_path)):
                 companion_stem, extension = os.path.splitext(companion)
                 if (companion_stem != os.path.basename(stem)
@@ -802,6 +1009,57 @@ def resultado_command(cfg, base_dir=None):
                 target = os.path.join(final_output_dir, target_name)
                 shutil.copy2(source, target)
                 copied.add(target)
+
+        interrows_dir = os.path.dirname(
+            results.get('entrelinhas_geojson') or results['geojson']
+        )
+        misalignment_report = os.path.join(interrows_dir, 'relatorio_row_misaligned.txt')
+        if os.path.isfile(misalignment_report):
+            shutil.copy2(
+                misalignment_report,
+                os.path.join(final_output_dir, 'relatorio_row_misaligned.txt'),
+            )
+        spacing_report = os.path.join(interrows_dir, 'relatorio_spacing_gap.txt')
+        if os.path.isfile(spacing_report):
+            shutil.copy2(
+                spacing_report,
+                os.path.join(final_output_dir, 'relatorio_spacing_gap.txt'),
+            )
+        tight_report = os.path.join(interrows_dir, 'relatorio_spacing_tight.txt')
+        if os.path.isfile(tight_report):
+            shutil.copy2(
+                tight_report,
+                os.path.join(final_output_dir, 'relatorio_spacing_tight.txt'),
+            )
+        maneuver_report = os.path.join(interrows_dir, 'relatorio_turn_unsure.txt')
+        if final_headland_report is not None:
+            with open(os.path.join(final_output_dir, 'relatorio_turn_unsure.txt'),
+                      'w', encoding='utf-8') as destination:
+                destination.write('Relatório da revalidação final das cabeceiras\n')
+                destination.write('\n'.join(final_headland_report) + '\n')
+        elif os.path.isfile(maneuver_report):
+            with open(maneuver_report, 'r', encoding='utf-8') as source:
+                report_text = source.read()
+            report_text = report_text.replace(
+                'predicao_entrelinhas.shp',
+                f'{cfg.get("lines_output_name", "Linhas")}.shp',
+            )
+            with open(os.path.join(final_output_dir, 'relatorio_turn_unsure.txt'),
+                      'w', encoding='utf-8') as destination:
+                destination.write(report_text)
+
+        report_lines = []
+        for message in z_report_messages:
+            for source_name, output_name in report_name_map.items():
+                message = message.replace(source_name, output_name)
+            report_lines.append(message)
+        report_path = os.path.join(final_output_dir, 'relatorio_z_suspect.txt')
+        with open(report_path, 'w', encoding='utf-8') as report:
+            report.write('Relatório de validação Z_SUSPECT\n')
+            if report_lines:
+                report.write('\n'.join(report_lines) + '\n')
+            else:
+                report.write('Nenhuma inconsistência Z_SUSPECT identificada.\n')
 
         # Remove this retired product from earlier runs of the same delivery.
         for filename in os.listdir(final_output_dir):

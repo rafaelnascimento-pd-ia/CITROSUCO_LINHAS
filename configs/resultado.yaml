@@ -16,7 +16,7 @@ max_line_vertices: 80
 line_simplify_tolerance_m: 0.1
 route_smoothing_radius_m: 0.5
 route_smoothing_min_turn_deg: 15.0
-route_simplify_tolerance_m: 0.035
+route_simplify_tolerance_m: 0.5
 max_boundary_vertices: 100
 boundary_simplify_tolerance_m: 0.1
 
@@ -30,6 +30,11 @@ skip_postprocess: false
 export_as_lines: true
 profile: curva
 calc_entrelinhas: true
+ajuste_pontas_inspector: true
+setorizar_transicoes_inviaveis: true
+# Recuo máximo por ponta, usado apenas se a divisão simples não passar
+# na validação completa do Inspector.
+setores_recuo_maximo_m: 115.0
 min_row_spacing_m: 4.0
 max_row_spacing_m: 8.5
 
@@ -50,7 +55,7 @@ field_partition:
   min_rows: 3
   min_support_spacing_factor: 2.0
   grid_resolution_m: 1.0
-  max_grid_cells: 4000000
+  max_grid_cells: 8000000
 
 # MDT informado para a geração da bordadura.
 mdt_path: Gerar_bordadura/MDT.tif

@@ -63,6 +63,53 @@ def make_polygon_3d(poly, mdt_src):
     return Polygon(new_ext, new_ints)
 
 
+def border_vertex_count(geom):
+    """Count vertices in the largest open exterior ring, matching the inspector."""
+    polygons = geom.geoms if geom.geom_type == 'MultiPolygon' else [geom]
+    return max((max(0, len(poly.exterior.coords) - 1) for poly in polygons), default=0)
+
+
+def simplify_border_to_limit(geom, limit=100):
+    """Find the least topology-preserving simplification that meets the cap."""
+    if geom is None or geom.is_empty or border_vertex_count(geom) <= limit:
+        return geom
+
+    bounds = geom.bounds
+    tolerance = max(((bounds[2] - bounds[0]) ** 2 + (bounds[3] - bounds[1]) ** 2) ** 0.5 * 1e-9, 1e-6)
+    lower = 0.0
+    upper_candidate = None
+    for _ in range(40):
+        candidate = geom.simplify(tolerance, preserve_topology=True)
+        if candidate.is_valid and not candidate.is_empty and border_vertex_count(candidate) <= limit:
+            upper_candidate = candidate
+            break
+        lower = tolerance
+        tolerance *= 2.0
+    if upper_candidate is None:
+        print(
+            f'[ERRO] Bordadura com {border_vertex_count(geom)} vértices: '
+            f'não foi possível atingir o limite de {limit} sem perder validade.'
+        )
+        raise ValueError(
+            f'Não foi possível simplificar bordadura válida para até {limit} vértices '
+            f'(contagem atual: {border_vertex_count(geom)}).'
+        )
+
+    # Refine the tolerance interval to keep the closest shape to the original.
+    upper = tolerance
+    for _ in range(16):
+        middle = (lower + upper) / 2.0
+        candidate = geom.simplify(middle, preserve_topology=True)
+        if candidate.is_valid and not candidate.is_empty and border_vertex_count(candidate) <= limit:
+            upper = middle
+            upper_candidate = candidate
+        else:
+            lower = middle
+    if not upper_candidate.is_valid or border_vertex_count(upper_candidate) > limit:
+        raise ValueError('A simplificação da bordadura não passou pela validação geométrica.')
+    return upper_candidate
+
+
 def make_bordadura_route(poly):
     """Extrai o contorno externo como rota contínua, sem corte artificial."""
     if poly is None or poly.is_empty:
@@ -97,6 +144,10 @@ def process_talhao(talhao_path, src_mdt, output_path, transformer, metric_crs, b
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     from src.field_partition import build_borders
     gdf_talhao_m = build_borders(gdf_talhao_m, buffer_distance)
+    # Simplify the generated border in metric coordinates before sampling Z
+    # and before any Shapefile is created. Z is then sampled at each retained
+    # vertex, while X/Y of those vertices remain unchanged.
+    gdf_talhao_m.geometry = gdf_talhao_m.geometry.map(simplify_border_to_limit)
 
     # Explodir para Single Part
     if 'field_id' not in gdf_talhao_m.columns:
